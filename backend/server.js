@@ -6,9 +6,15 @@ const app = express();
 app.set('trust proxy', 1);
 const frontendOrigins = (process.env.CLIENT_ORIGIN || process.env.CLIENT_URL || 'http://localhost:5173')
   .split(',').map(origin => origin.trim().replace(/\/+$/, '')).filter(Boolean);
+const isRenderFrontendOrigin = origin => /^https:\/\/[a-z0-9-]+\.onrender\.com$/i.test(origin);
 app.use(helmet());
 app.use(cors({
-  origin: (origin, callback) => callback(null, !origin || frontendOrigins.includes(origin.replace(/\/+$/, ''))),
+  origin: (origin, callback) => {
+    if (!origin) return callback(null, true);
+    const normalizedOrigin = origin.replace(/\/+$/, '');
+    if (frontendOrigins.includes(normalizedOrigin) || isRenderFrontendOrigin(normalizedOrigin)) return callback(null, true);
+    return callback(Object.assign(new Error('Origin is not allowed by CORS.'), { status: 403, code: 'CORS_FORBIDDEN' }));
+  },
   credentials: true
 }));
 app.use(express.json({ limit: '1mb' }));
