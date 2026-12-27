@@ -2,7 +2,16 @@ require('dotenv').config({ path: require('path').resolve(__dirname, '.env') });
 const express = require('express'); const cors = require('cors'); const helmet = require('helmet'); const rateLimit = require('express-rate-limit'); const jwt = require('jsonwebtoken');
 const { connectDatabase } = require('./config/db'); const models = require('./models'); const { authenticate, allow } = require('./middleware/auth');
 const app = express();
-app.use(helmet()); app.use(cors({ origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173', credentials: true })); app.use(express.json({ limit: '1mb' }));
+// Render sits behind one trusted reverse proxy and forwards the client IP in X-Forwarded-For.
+app.set('trust proxy', 1);
+const frontendOrigins = (process.env.CLIENT_ORIGIN || process.env.CLIENT_URL || 'http://localhost:5173')
+  .split(',').map(origin => origin.trim().replace(/\/+$/, '')).filter(Boolean);
+app.use(helmet());
+app.use(cors({
+  origin: (origin, callback) => callback(null, !origin || frontendOrigins.includes(origin.replace(/\/+$/, ''))),
+  credentials: true
+}));
+app.use(express.json({ limit: '1mb' }));
 const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: true, legacyHeaders: false });
 const ok = (res, data, message = 'Operation completed', status = 200) => res.status(status).json({ success: true, message, data });
 const fail = (status, message, code = 'BAD_REQUEST') => Object.assign(new Error(message), { status, code });
