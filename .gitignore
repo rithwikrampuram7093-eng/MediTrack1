@@ -1,0 +1,12 @@
+node_modules/
+frontend/dist/
+backend/node_modules/
+backend/frontend/dist/
+backend/frontend/
+backend/.env
+backend/.local/
+.env
+.tmp-recording-frames/
+coverage/
+*.log
+.local/
