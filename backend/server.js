@@ -1,6 +1,7 @@
 require('dotenv').config({ path: require('path').resolve(__dirname, '..', '.env') });
 const express = require('express'); const cors = require('cors'); const helmet = require('helmet'); const rateLimit = require('express-rate-limit'); const jwt = require('jsonwebtoken');
 const { connectDatabase } = require('./config/db'); const models = require('./models'); const { authenticate, allow } = require('./middleware/auth');
+const { getAdminDashboard } = require('./services/adminAnalytics');
 const app = express();
 // Render sits behind one trusted reverse proxy and forwards the client IP in X-Forwarded-For.
 app.set('trust proxy', 1);
@@ -43,6 +44,35 @@ app.post('/api/auth/login', authLimiter, async (req, res, next) => { try {
   ok(res, { token, user: user.toJSON() }, 'Signed in');
 } catch (e) { next(e); } });
 app.get('/api/auth/me', authenticate, (req, res) => ok(res, { user: req.user.toJSON() }));
+app.patch('/api/auth/me', authenticate, async (req, res, next) => { try {
+  const changes = {};
+  if (req.body.name !== undefined) {
+    const name = String(req.body.name).trim();
+    if (!name || name.length > 100) throw fail(422, 'Provide a name up to 100 characters.', 'VALIDATION_ERROR');
+    changes.name = name;
+  }
+  if (req.body.email !== undefined) {
+    const email = String(req.body.email).trim().toLowerCase();
+    if (!/^\S+@\S+\.\S+$/.test(email)) throw fail(422, 'Provide a valid email address.', 'VALIDATION_ERROR');
+    changes.email = email;
+  }
+  const user = Object.keys(changes).length
+    ? await models.User.findByIdAndUpdate(req.user._id, { $set: changes }, { new: true, runValidators: true })
+    : req.user;
+  if (!user) throw fail(404, 'User account not found.', 'NOT_FOUND');
+  ok(res, { user: user.toJSON() }, 'Profile updated');
+} catch (e) { next(e); } });
+app.patch('/api/auth/password', authenticate, async (req, res, next) => { try {
+  const { currentPassword, newPassword } = req.body;
+  if (!currentPassword || typeof newPassword !== 'string' || newPassword.length < 8 || !/[A-Za-z]/.test(newPassword) || !/\d/.test(newPassword) || Buffer.byteLength(newPassword, 'utf8') > 72) {
+    throw fail(422, 'New password must be at least 8 characters, include a letter and a number, and be no more than 72 bytes.', 'VALIDATION_ERROR');
+  }
+  const user = await models.User.findById(req.user._id).select('+password');
+  if (!user || !(await user.verifyPassword(currentPassword))) throw fail(401, 'Current password is incorrect.', 'INVALID_CREDENTIALS');
+  user.password = newPassword;
+  await user.save();
+  ok(res, null, 'Password updated');
+} catch (e) { next(e); } });
 app.post('/api/auth/logout', (req, res) => { res.clearCookie('meditrack', { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production' }); ok(res, null, 'Signed out'); });
 
 // Staff creation and profile records are performed together so users cannot self-assign a privileged role.
@@ -63,7 +93,7 @@ app.patch('/api/staff/:id/status', authenticate, allow('Admin'), async (req, res
 const resourceConfig = {
   patients: { model: 'Patient', read: ['Admin','Doctor','Receptionist'], write: ['Admin','Receptionist'], populate: 'user', search: 'patientId' },
   doctors: { model: 'Doctor', read: ['Admin','Doctor','Receptionist','Patient'], write: ['Admin'], populate: 'user department', search: 'doctorId' },
-  departments: { model: 'Department', read: ['Admin','Doctor','Receptionist','Patient'], write: ['Admin'], populate: 'doctors', search: 'name code' },
+  departments: { model: 'Department', read: ['Admin','Doctor','Receptionist','Patient'], write: ['Admin'], populate: { path: 'doctors', populate: { path: 'user' } }, search: 'name code' },
   appointments: { model: 'Appointment', read: ['Admin','Doctor','Receptionist','Patient'], write: ['Admin','Doctor','Receptionist','Patient'], populate: [{ path: 'patient', populate: { path: 'user' } }, { path: 'doctor', populate: { path: 'user' } }, 'department'], search: 'reason' },
   'medical-records': { model: 'MedicalRecord', read: ['Admin','Doctor','Patient'], write: ['Admin','Doctor'], populate: [{ path: 'patient', populate: { path: 'user' } }, { path: 'doctor', populate: { path: 'user' } }, 'appointment'], search: 'diagnosis' },
   prescriptions: { model: 'Prescription', read: ['Admin','Doctor','Patient'], write: ['Admin','Doctor'], populate: [{ path: 'patient', populate: { path: 'user' } }, { path: 'doctor', populate: { path: 'user' } }, 'medicalRecord'], search: 'medicines.name' },
@@ -116,10 +146,132 @@ for (const [resource, config] of Object.entries(resourceConfig)) {
 }
 app.patch('/api/appointments/:id/status', authenticate, allow('Admin','Doctor','Receptionist','Patient'), async (req,res,next)=>{ try { if (!['Pending','Confirmed','Completed','Cancelled','Rejected'].includes(req.body.status)) throw fail(422,'Invalid appointment status.','VALIDATION_ERROR'); if(req.user.role==='Patient'&&req.body.status!=='Cancelled') throw fail(403,'Patients may only cancel their own appointments.','FORBIDDEN'); const owner=await ownFilter('appointments',req); const item=await models.Appointment.findOneAndUpdate({_id:req.params.id,...owner},{ status:req.body.status, notes:['Admin','Doctor','Receptionist'].includes(req.user.role)?req.body.notes:undefined },{new:true,runValidators:true}); if(!item) throw fail(404,'Appointment not found.','NOT_FOUND'); await models.ActivityLog.create({user:req.user._id,action:'update:appointment-status',resourceType:'Appointment',resourceId:item._id}); ok(res,item); } catch(e){next(e);} });
 // Patient portal endpoints always scope through the authenticated patient's profile.
+function portalPatientView(patient) {
+  const user = patient.user || {};
+  const emergencyParts = String(patient.emergencyContact || '').split('|').map(value => value.trim());
+  const emergencyContact = emergencyParts.length >= 3
+    ? { name: emergencyParts[0], relationship: emergencyParts[1], phone: emergencyParts[2] }
+    : { phone: emergencyParts[0] || '' };
+  const age = patient.dateOfBirth
+    ? (() => {
+        const today = new Date();
+        const birthDate = new Date(patient.dateOfBirth);
+        const beforeBirthday = today.getUTCMonth() < birthDate.getUTCMonth()
+          || (today.getUTCMonth() === birthDate.getUTCMonth() && today.getUTCDate() < birthDate.getUTCDate());
+        return Math.max(0, today.getUTCFullYear() - birthDate.getUTCFullYear() - Number(beforeBirthday));
+      })()
+    : null;
+  return {
+    _id: patient._id,
+    patientId: patient.patientId,
+    medicalRecordNumber: patient.patientId,
+    patientName: user.name || 'Patient',
+    email: user.email || '',
+    phone: user.phone || '',
+    address: patient.address || '',
+    dateOfBirth: patient.dateOfBirth || null,
+    age,
+    gender: patient.gender || '',
+    bloodGroup: patient.bloodGroup || '',
+    allergies: patient.allergies || [],
+    medicalConditions: patient.existingConditions || [],
+    pastSurgeries: [],
+    emergencyContact,
+    isDemo: Boolean(patient.demoKey)
+  };
+}
+app.get('/api/patient-portal/overview', authenticate, allow('Patient'), async (req,res,next)=>{ try {
+  const patient = await models.Patient.findOne({ user: req.user._id }).populate('user');
+  if (!patient) throw fail(404, 'Patient profile not found.', 'NOT_FOUND');
+  const [records, prescriptions, appointments, totalVisits] = await Promise.all([
+    models.MedicalRecord.find({ patient: patient._id }).sort({ visitDate: -1 }).populate({ path: 'doctor', populate: [{ path: 'user' }, { path: 'department' }] }).limit(5),
+    models.Prescription.find({ patient: patient._id }).sort({ prescribedDate: -1 }).limit(20),
+    models.Appointment.find({ patient: patient._id, date: { $gte: new Date() }, status: { $in: ['Pending', 'Confirmed'] } }).sort({ date: 1 }).limit(1),
+    models.MedicalRecord.countDocuments({ patient: patient._id })
+  ]);
+  const next = appointments[0];
+  const medicationMap = new Map();
+  for (const prescription of prescriptions) {
+    for (const medicine of prescription.medicines || []) {
+      const key = String(medicine.name || '').trim().toLowerCase();
+      if (key && !medicationMap.has(key)) {
+        medicationMap.set(key, { name: medicine.name, dosage: medicine.dosage, frequency: medicine.frequency });
+      }
+    }
+  }
+  const medications = [...medicationMap.values()];
+  const recentVisits = records.map(record => ({
+    _id: record._id,
+    visitDate: record.visitDate,
+    diagnosis: record.diagnosis,
+    doctor: { name: record.doctor?.user?.name || 'Doctor' },
+    department: { name: record.doctor?.department?.name || 'General' },
+    visitStatus: 'Completed',
+    isDemo: Boolean(record.demoKey)
+  }));
+  ok(res, {
+    patient: portalPatientView(patient),
+    summary: {
+      medicalRecordNumber: patient.patientId,
+      totalVisits,
+      lastVisitDate: records[0]?.visitDate || null,
+      nextAppointment: next ? { date: next.date, startTime: next.time } : null,
+      pendingFollowUpsCount: 0,
+      activeConditions: patient.existingConditions || [],
+      allergies: patient.allergies || [],
+      currentMedications: medications
+    },
+    recentVisits
+  });
+} catch(e) { next(e); } });
 app.get('/api/patient-portal/profile', authenticate, allow('Patient'), async (req,res,next)=>{ try { const patient=await models.Patient.findOne({user:req.user._id}).populate('user'); if(!patient) throw fail(404,'Patient profile not found.','NOT_FOUND'); ok(res,patient); } catch(e){next(e);} });
-for (const [path, model] of [['history','MedicalRecord'],['prescriptions','Prescription'],['reports','Report'],['appointments','Appointment']]) app.get(`/api/patient-portal/${path}`, authenticate, allow('Patient'), async (req,res,next)=>{ try { const patient=await models.Patient.findOne({user:req.user._id}); const items=await models[model].find({patient:patient?._id}).sort({createdAt:-1}).populate('doctor'); ok(res,items); } catch(e){next(e);} });
-app.get('/api/patient-portal/history/:recordId', authenticate, allow('Patient'), async (req,res,next)=>{ try { const patient=await models.Patient.findOne({user:req.user._id}); const record=await models.MedicalRecord.findOne({_id:req.params.recordId,patient:patient?._id}).populate('doctor'); if(!record) throw fail(404,'Medical record not found.','NOT_FOUND'); ok(res,record); } catch(e){next(e);} });
+app.patch('/api/patient-portal/profile', authenticate, allow('Patient'), async (req,res,next)=>{ try {
+  const userChanges = {};
+  if (req.body.email !== undefined) {
+    const email = String(req.body.email).trim().toLowerCase();
+    if (!/^\S+@\S+\.\S+$/.test(email)) throw fail(422, 'Provide a valid contact email.', 'VALIDATION_ERROR');
+    userChanges.email = email;
+  }
+  if (req.body.phone !== undefined) userChanges.phone = String(req.body.phone).trim();
+  const user = Object.keys(userChanges).length
+    ? await models.User.findByIdAndUpdate(req.user._id, { $set: userChanges }, { new: true, runValidators: true })
+    : req.user;
+  const patientChanges = {};
+  if (req.body.address !== undefined) patientChanges.address = String(req.body.address).trim();
+  if (req.body.emergencyContact !== undefined) {
+    const contact = req.body.emergencyContact || {};
+    patientChanges.emergencyContact = [contact.name, contact.relationship, contact.phone]
+      .map(value => String(value || '').trim()).join('|');
+  }
+  const patient = await models.Patient.findOneAndUpdate(
+    { user: req.user._id }, { $set: patientChanges }, { new: true, runValidators: true }
+  ).populate('user');
+  if (!patient || !user) throw fail(404, 'Patient profile not found.', 'NOT_FOUND');
+  await models.ActivityLog.create({ user: req.user._id, action: 'update:patient-contact', resourceType: 'Patient', resourceId: patient._id });
+  ok(res, { patient: portalPatientView(patient) }, 'Contact details updated');
+} catch(e) { next(e); } });
+for (const [path, model] of [['history','MedicalRecord'],['prescriptions','Prescription'],['reports','Report'],['appointments','Appointment']]) app.get(`/api/patient-portal/${path}`, authenticate, allow('Patient'), async (req,res,next)=>{ try {
+  const patient=await models.Patient.findOne({user:req.user._id});
+  const populate = model === 'Appointment'
+    ? [{ path: 'doctor', populate: { path: 'user' } }, 'department']
+    : [{ path: 'doctor', populate: [{ path: 'user' }, { path: 'department' }] }];
+  if (model === 'Prescription' || model === 'Report') populate.push('medicalRecord');
+  const items=await models[model].find({patient:patient?._id}).sort({createdAt:-1}).populate(populate);
+  ok(res,items);
+} catch(e){next(e);} });
+app.get('/api/patient-portal/history/:recordId', authenticate, allow('Patient'), async (req,res,next)=>{ try {
+  const patient=await models.Patient.findOne({user:req.user._id});
+  const record=await models.MedicalRecord.findOne({_id:req.params.recordId,patient:patient?._id}).populate({ path: 'doctor', populate: [{ path: 'user' }, { path: 'department' }] });
+  if(!record) throw fail(404,'Medical record not found.','NOT_FOUND');
+  const prescriptions=await models.Prescription.find({medicalRecord:record._id});
+  const reports=await models.Report.find({medicalRecord:record._id});
+  const medicationRows=prescriptions.flatMap(item=>(item.medicines||[]).map(medicine=>{ const data=medicine.toJSON ? medicine.toJSON() : medicine; return { ...data, medicationName:data.name }; }));
+  ok(res,{ ...record.toJSON(), visitStatus:'Completed', isDemo:Boolean(record.demoKey), prescriptions:medicationRows, reports:reports.map(item=>({title:item.title,reportDate:item.createdDate,summary:item.description})) });
+} catch(e){next(e);} });
 app.get('/api/activity-logs', authenticate, allow('Admin'), async (req,res,next)=>{ try { const page=Math.max(1,Number(req.query.page)||1),limit=Math.min(100,Math.max(1,Number(req.query.limit)||20)); const [items,total]=await Promise.all([models.ActivityLog.find().populate('user','name email role').sort({createdAt:-1}).skip((page-1)*limit).limit(limit),models.ActivityLog.countDocuments()]); ok(res,{items,pagination:{page,limit,total,pages:Math.ceil(total/limit)}}); } catch(e){next(e);} });
+app.get('/api/analytics/dashboard', authenticate, allow('Admin'), async (req,res,next)=>{ try {
+  ok(res, await getAdminDashboard(models, req.query));
+} catch(e) { next(e); } });
 app.get('/api/analytics/:type', authenticate, allow('Admin'), async (req,res,next)=>{ try {
   const range = Number(req.query.days) || 30; const since = new Date(Date.now()-range*86400000); const [patients,doctors,receptionists,departments,appointments,pending,completed,cancelled,recentPatients,recentAppointments] = await Promise.all([models.Patient.countDocuments(),models.Doctor.countDocuments(),models.Receptionist.countDocuments(),models.Department.countDocuments(),models.Appointment.countDocuments({createdAt:{$gte:since}}),models.Appointment.countDocuments({status:'Pending',createdAt:{$gte:since}}),models.Appointment.countDocuments({status:'Completed',createdAt:{$gte:since}}),models.Appointment.countDocuments({status:'Cancelled',createdAt:{$gte:since}}),models.Patient.find().sort({createdAt:-1}).limit(5).populate('user'),models.Appointment.find({createdAt:{$gte:since}}).sort({date:-1}).limit(8).populate([{path:'patient',populate:{path:'user'}},{path:'doctor',populate:{path:'user'}}])]);
   ok(res,{patients,doctors,receptionists,departments,appointments,pending,completed,cancelled,recentPatients,recentAppointments,rangeDays:range});

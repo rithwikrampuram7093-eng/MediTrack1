@@ -47,7 +47,7 @@ All JSON API routes are under `/api`; responses use `{ success, message, data }`
 | Resource | Routes | Access |
 | --- | --- | --- |
 | Health | `GET /health` | Public; server and DB state reported separately |
-| Auth | `POST /auth/register`, `POST /auth/login`, `GET /auth/me`, `POST /auth/logout` | Public sign in/up; authenticated session lookup |
+| Auth | `POST /auth/register`, `POST /auth/login`, `GET /auth/me`, `PATCH /auth/me`, `PATCH /auth/password`, `POST /auth/logout` | Public sign in/up; authenticated profile and password management |
 | Patients | `GET /patients`, `GET /patients/:id`, `POST /patients`, `PUT /patients/:id`, `DELETE /patients/:id` | Admin, Doctor, Receptionist reads; Admin/Receptionist writes; public registration creates patient profile |
 | Doctors | `GET /doctors`, `GET /doctors/:id`, `POST /doctors`, `PUT /doctors/:id`, `DELETE /doctors/:id` | Authenticated reads; Admin writes |
 | Departments | `GET /departments`, `GET /departments/:id`, `POST /departments`, `PUT /departments/:id`, `DELETE /departments/:id` | Authenticated reads; Admin writes |
@@ -55,8 +55,8 @@ All JSON API routes are under `/api`; responses use `{ success, message, data }`
 | Clinical data | `/medical-records`, `/prescriptions`, `/reports` support documented list/detail/create/update operations; records also support delete | Admin/Doctor clinical writes; patient reads are ownership scoped |
 | Staff | `GET /staff`, `POST /staff`, `PUT /staff/:id`, `PATCH /staff/:id/status` | Admin only |
 | Activity | `GET /activity-logs` | Admin only, paginated |
-| Portal | `GET /patient-portal/profile`, `/history`, `/history/:recordId`, `/prescriptions`, `/reports`, `/appointments` | Patient only; server scopes by current profile |
-| Analytics | `GET /analytics/overview?days=30` | Admin only; database counts and recent data |
+| Portal | `GET /patient-portal/overview`, `/profile`, `/history`, `/history/:recordId`, `/prescriptions`, `/reports`, `/appointments`; `PATCH /patient-portal/profile` | Patient only; server scopes by current profile |
+| Analytics | `GET /analytics/dashboard` and `GET /analytics/overview?days=30` | Admin only; database-backed totals, trends, patient/department/doctor analytics, activity, and audit entries |
 
 List endpoints accept `page`, `limit`, and `search`; appointments accept `status`. The analytics overview accepts `days` (1, 7, 30, 90). All endpoint strings live in `frontend/src/api/client.js`; `paths` are prefixed by the single Axios base `/api`, so calls never add a second `/api` prefix.
 

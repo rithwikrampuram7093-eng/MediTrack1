@@ -86,6 +86,23 @@ describe('MongoDB demo seeder on an isolated disposable replica set', () => {
     }
     const analytics = await request(app).get('/api/analytics/overview?days=30').set('Cookie', `meditrack=${adminToken}`);
     expect(analytics.body.data.patients).toBe(8);
+    const dashboard = await request(app).get('/api/analytics/dashboard?preset=all').set('Cookie', `meditrack=${adminToken}`);
+    expect(dashboard.status).toBe(200);
+    expect(dashboard.body.data.overview.totalPatients).toBe(8);
+    expect(dashboard.body.data.overview.totalDepartments).toBe(5);
+    expect(dashboard.body.data.deptAnalytics).toHaveLength(5);
+    expect(dashboard.body.data.doctorAnalytics).toHaveLength(5);
+    expect(dashboard.body.data.patientAnalytics.topVisitors).toHaveLength(8);
+    expect(dashboard.body.data.activity.activities.length).toBeGreaterThan(0);
+    const accountProfile = await request(app).patch('/api/auth/me')
+      .set('Cookie', `meditrack=${adminToken}`)
+      .send({ name: 'Demo Administrator', email: 'admin@meditrack.test' });
+    expect(accountProfile.status).toBe(200);
+    expect(accountProfile.body.data.user.role).toBe('Admin');
+    const passwordCheck = await request(app).patch('/api/auth/password')
+      .set('Cookie', `meditrack=${adminToken}`)
+      .send({ currentPassword: 'incorrect-password', newPassword: 'ValidPassword123' });
+    expect(passwordCheck.status).toBe(401);
     const login = await request(app).post('/api/auth/login').send({ email: patient.email, password: demoPassword });
     expect(login.status).toBe(200);
     expect(login.body.data.token).toEqual(expect.any(String));
@@ -95,11 +112,24 @@ describe('MongoDB demo seeder on an isolated disposable replica set', () => {
     expect(profile.status).toBe(200);
     expect(profile.body.data.user.email).toBe('patient01@meditrack.test');
     expect(profile.body.data.user.password).toBeUndefined();
+    const portalOverview = await request(app).get('/api/patient-portal/overview').set('Cookie', patientCookie);
+    expect(portalOverview.status).toBe(200);
+    expect(portalOverview.body.data.patient.patientName).toBe('Aarav Mehta');
+    expect(portalOverview.body.data.summary.totalVisits).toBeGreaterThan(0);
+    expect(portalOverview.body.data.recentVisits.length).toBeGreaterThan(0);
     for (const endpoint of ['/api/patient-portal/history', '/api/patient-portal/prescriptions', '/api/patient-portal/reports', '/api/patient-portal/appointments']) {
       const response = await request(app).get(endpoint).set('Cookie', patientCookie);
       expect(response.status).toBe(200);
       expect(response.body.data.length).toBeGreaterThan(0);
     }
+    const profileUpdate = await request(app).patch('/api/patient-portal/profile').set('Cookie', patientCookie).send({
+      phone: '+1-555-0101',
+      email: 'patient01@meditrack.test',
+      address: '14 Oak Street',
+      emergencyContact: { name: '', relationship: '', phone: '' }
+    });
+    expect(profileUpdate.status).toBe(200);
+    expect(profileUpdate.body.data.patient.patientName).toBe('Aarav Mehta');
     const otherPatient = await models.Patient.findOne({ patientId: 'MT-DEMO-P-002' });
     const otherRecord = await models.MedicalRecord.findOne({ patient: otherPatient._id });
     const privateResponse = await request(app).get(`/api/patient-portal/history/${otherRecord._id}`).set('Cookie', patientCookie);
